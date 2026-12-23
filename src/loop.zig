@@ -238,7 +238,17 @@ pub fn clientLoop(client_sock_fd: i32, env_str: []const u8, prompt_editor_capabi
 
     try signal.openSignalPipe();
     defer signal.closeSignalPipe();
-    signal.installWakeHandler(@backingInt(lib_posix.SIG.WINCH));
+    const handlers = [_]signal.WakeHandler{
+        signal.installWakeHandler(@backingInt(lib_posix.SIG.WINCH)),
+        signal.installWakeHandler(@backingInt(lib_posix.SIG.TERM)),
+        signal.installWakeHandler(@backingInt(lib_posix.SIG.HUP)),
+        signal.installWakeHandler(@backingInt(lib_posix.SIG.INT)),
+    };
+    // Restore the caller's handlers before closing their wake pipe. Otherwise
+    // Ctrl C (SIGINT), SIGTERM, and SIGHUP would reach handlers that can no
+    // longer wake the client. These signals could not stop it while its
+    // terminal is being attached to another session.
+    defer for (handlers) |handler| handler.restore();
 
     // Make socket non-blocking to avoid blocking on writes
     var sock_flags = try lib_posix.fcntl(client_sock_fd, lib_posix.F.GETFL, 0);
@@ -329,7 +339,7 @@ pub fn clientLoop(client_sock_fd: i32, env_str: []const u8, prompt_editor_capabi
         _ = try lib_posix.poll(poll_fds.items, poll_timeout);
 
         if (poll_fds.items[2].revents & lib_posix.POLL.IN != 0) {
-            signal.drainSignalPipe();
+            try signal.drainSignalPipe();
             const next_size = ipc.getTerminalSize(lib_posix.STDOUT_FILENO);
             try ipc.appendMessage(
                 gpa,
@@ -485,7 +495,7 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
     std.log.info("daemon started session=<redacted> pty_fd={d}", .{pty_fd});
 
     try signal.openSignalPipe();
-    signal.installWakeHandler(@backingInt(lib_posix.SIG.TERM));
+    _ = signal.installWakeHandler(@backingInt(lib_posix.SIG.TERM));
     var poll_fds = try std.ArrayList(lib_posix.pollfd).initCapacity(gpa, 8);
     defer poll_fds.deinit(gpa);
 
@@ -551,12 +561,19 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
         // A pending title observation needs a bounded poll so the coalescer's
         // debounce / max-settle / heartbeat deadlines still fire on an
         // otherwise idle session. -1 when nothing is pending.
-        _ = try lib_posix.poll(poll_fds.items, daemon.pollTimeoutMs(io));
+        var poll_timeout = daemon.pollTimeoutMs(io);
+        // A pending write needs a clock tick even when nothing else happens.
+        if (daemon.pending_write != null and (poll_timeout < 0 or poll_timeout > 1000)) poll_timeout = 1000;
+        _ = try lib_posix.poll(poll_fds.items, poll_timeout);
         try daemon.flushTitleIfDue(gpa, io);
         daemon.flushProgramStatusIfDue(gpa, io);
 
+        if (daemon.pending_write != null) {
+            try daemon.checkWriteDeadline(gpa, std.Io.Timestamp.now(io, .awake).toMilliseconds());
+        }
+
         if (poll_fds.items[2].revents & lib_posix.POLL.IN != 0) {
-            signal.drainSignalPipe();
+            signal.drainSignalPipe() catch {};
             std.log.info(
                 "SIGTERM received, shutting down gracefully session=<redacted>",
                 .{},
@@ -629,6 +646,7 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
                     // Only clients that sent .Init (a real zmx attach) count,
                     // not a `zmx run` tail-only client.
                     if (!daemon.hasTerminalClient() and
+                        daemon.pending_write == null and
                         daemon.pty_write_buf.items.len < Daemon.PTY_WRITE_BUF_MAX)
                     {
                         util.respondToDeviceAttributes(gpa, &daemon.pty_write_buf, buf[0..n]);
@@ -652,7 +670,7 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
 
                             // Notify connected clients
                             for (daemon.clients.items) |c| {
-                                if (c.isPlumbing()) continue;
+                                if (!c.wants_output) continue;
                                 ipc.appendMessage(gpa, &c.write_buf, .TaskComplete, &[_]u8{exit_code}) catch {};
                                 c.has_pending_output = true;
                             }
@@ -665,18 +683,16 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
                         );
                     }
 
-                    // Broadcast data to all clients.
-                    // Rewrite OSC 133;A to include redraw=0 so the outer terminal
-                    // does not clear prompt lines on resize (issue #111).
-                    const redrawn = util.rewritePromptRedraw(gpa, buf[0..n]) orelse buf[0..n];
-                    defer if (redrawn.ptr != buf[0..n].ptr) gpa.free(redrawn);
+                    try daemon.scanWriteMarkers(gpa, buf[0..n]);
+
+                    // Broadcast data to subscribed clients.
                     // The daemon answered any OSC 7501 feature query above, so
                     // client terminals must not see (and answer) it again.
-                    const stripped = program_status.stripQueries(gpa, redrawn);
+                    const stripped = program_status.stripQueries(gpa, buf[0..n]);
                     defer if (stripped) |value| gpa.free(value);
-                    const broadcast_data = stripped orelse redrawn;
+                    const broadcast_data = stripped orelse buf[0..n];
                     for (daemon.clients.items) |client| {
-                        if (client.isPlumbing()) continue;
+                        if (!client.wants_output) continue;
                         client.queueLiveOutput(gpa, broadcast_data) catch |err| {
                             std.log.warn(
                                 "failed to buffer output for client err={s}",
@@ -709,6 +725,7 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
                 };
                 if (n == 0) break;
                 daemon.pty_write_buf.replaceRange(gpa, 0, n, &[_]u8{}) catch unreachable;
+                if (daemon.pending_write) |*pending| pending.progress_ms = 0;
             }
         }
 
@@ -775,6 +792,7 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
                         .EnvSet => try daemon.handleEnvSet(gpa, client, msg.payload),
                         .History => try daemon.handleHistory(gpa, client, &term, msg.payload),
                         .Capture => try daemon.handleCapture(gpa, client, &term, msg.payload),
+                        .Tail => client.wants_output = true,
                         .Run => try daemon.handleRun(gpa, io, client, msg.payload),
                         .Refresh => try daemon.handleRefresh(gpa, client, &term),
                         .RefreshSelf => daemon.appendVisibleRefresh(gpa, client, &term),
@@ -862,6 +880,9 @@ pub const Client = struct {
     /// True once the client sent .Init, i.e. it is a real attached terminal
     /// that can render an Output repaint.
     is_terminal: bool = false,
+    /// Subscribed to Output/TaskComplete: sent .Init, .Run or .Tail. Plumbing
+    /// connections (`isPlumbing`) never send those, so they never get either.
+    wants_output: bool = false,
     /// True for `zmx watch-title` clients. They are process plumbing, not a
     /// user-visible client: they never receive Output/TaskComplete and are
     /// excluded from the `zmx list` client count.
@@ -954,6 +975,27 @@ pub const Client = struct {
     }
 };
 
+const write_ready_marker = "ZMX_WRITE_READY";
+const write_done_marker = "ZMX_WRITE_DONE:";
+const write_status_busy = 255;
+const write_stall_ms = 60 * 1000;
+// A full-screen app may have eaten the command, so READY never comes.
+const write_abandon_ms = 10 * 60 * 1000;
+
+/// A `zmx write` waiting on the shell in the session.
+const PendingWrite = struct {
+    const carry_max = 32;
+
+    client: ?*Client,
+    encoded: []u8,
+    streaming: bool = false,
+    // When the shell last made progress, 0 until the next clock tick.
+    progress_ms: i64 = 0,
+    // A marker can straddle two PTY reads.
+    carry: [carry_max]u8 = undefined,
+    carry_len: usize = 0,
+};
+
 /// Daemon is responsible for managing a zmx session.
 ///
 /// It holds all the state for a running session.  Instead of a single daemon for all sessions, we
@@ -968,6 +1010,9 @@ pub const Daemon = struct {
     socket_path: []const u8,
     // === opt ===
     pty_write_buf: std.ArrayList(u8) = .empty,
+    pending_write: ?PendingWrite = null,
+    // Input that arrives during a write: it would land in the file otherwise.
+    held_pty_input: std.ArrayList(u8) = .empty,
     clients: std.ArrayList(*Client) = .empty,
     labels: std.StringHashMapUnmanaged([]u8) = .empty,
     // This control which client is the leader.  The leader controls terminal state and
@@ -1038,6 +1083,8 @@ pub const Daemon = struct {
             gpa.free(entry.value_ptr.*);
         }
         self.labels.deinit(gpa);
+        if (self.pending_write) |pending| gpa.free(pending.encoded);
+        self.held_pty_input.deinit(gpa);
         self.pty_write_buf.deinit(gpa);
         self.title_coalescer.deinit(gpa);
         self.program_status.deinit(gpa);
@@ -1087,6 +1134,9 @@ pub const Daemon = struct {
                 .{client.socket_fd},
             );
             self.leader_client_fd = null;
+        }
+        if (self.pending_write) |*pending| {
+            if (pending.client == client) pending.client = null;
         }
         client.deinit(gpa);
         gpa.destroy(client);
@@ -1516,10 +1566,8 @@ pub const Daemon = struct {
         const skipped = client.skipped_bytes;
         client.skipped_bytes = 0;
         if (!self.has_pty_output) return;
-        const snapshot = util.serializeResyncState(gpa, term) orelse return;
-        defer gpa.free(snapshot);
-        const restore_data = util.rewritePromptRedraw(gpa, snapshot) orelse snapshot;
-        defer if (restore_data.ptr != snapshot.ptr) gpa.free(restore_data);
+        const restore_data = util.serializeResyncState(gpa, term) orelse return;
+        defer gpa.free(restore_data);
         ipc.appendMessage(gpa, &client.write_buf, .Output, restore_data) catch |err| {
             std.log.warn("failed to buffer resync snapshot err={s}", .{@errorName(err)});
             return;
@@ -1549,7 +1597,8 @@ pub const Daemon = struct {
         data: []const u8,
     ) ipc.SendAckStatus {
         if (data.len == 0) return .queued;
-        if (self.pty_write_buf.items.len + data.len > PTY_WRITE_BUF_MAX) {
+        const queue = if (self.pending_write != null) &self.held_pty_input else &self.pty_write_buf;
+        if (queue.items.len + data.len > PTY_WRITE_BUF_MAX) {
             std.log.warn(
                 "pty input dropped {d} bytes (buffer full, shell not reading)",
                 .{data.len},
@@ -1560,7 +1609,7 @@ pub const Daemon = struct {
         // NOTE: for local dev only
         // std.log.debug("buffering pty input data={x}", .{data});
 
-        self.pty_write_buf.appendSlice(gpa, data) catch |err| {
+        queue.appendSlice(gpa, data) catch |err| {
             std.log.warn(
                 "pty input dropped {d} bytes: {s}",
                 .{ data.len, @errorName(err) },
@@ -1743,6 +1792,7 @@ pub const Daemon = struct {
             payload[@sizeOf(ipc.Resize)]
         else
             0;
+        client.wants_output = true;
 
         // A client that just attached is being looked at, so it always takes
         // leadership and its grid is applied at once (CDXC:Zmx).
@@ -1771,12 +1821,8 @@ pub const Daemon = struct {
             );
             if (util.serializeTerminalState(gpa, term)) |term_output| {
                 std.log.debug("serialize terminal state", .{});
-                // Rewrite OSC 133;A to include redraw=0 so the outer terminal
-                // does not clear prompt lines on resize (issue #111).
-                const restore_data = util.rewritePromptRedraw(gpa, term_output) orelse term_output;
                 defer gpa.free(term_output);
-                defer if (restore_data.ptr != term_output.ptr) gpa.free(restore_data);
-                ipc.appendMessage(gpa, &client.write_buf, .Output, restore_data) catch |err| {
+                ipc.appendMessage(gpa, &client.write_buf, .Output, term_output) catch |err| {
                     std.log.warn(
                         "failed to buffer terminal state for client err={s}",
                         .{@errorName(err)},
@@ -1836,10 +1882,8 @@ pub const Daemon = struct {
         if (client.resync_pending) return;
         if (util.serializeVisibleTerminalState(gpa, term)) |term_output| {
             std.log.debug("serialize visible terminal state", .{});
-            const restore_data = util.rewritePromptRedraw(gpa, term_output) orelse term_output;
             defer gpa.free(term_output);
-            defer if (restore_data.ptr != term_output.ptr) gpa.free(restore_data);
-            ipc.appendMessage(gpa, &client.write_buf, .Output, restore_data) catch |err| {
+            ipc.appendMessage(gpa, &client.write_buf, .Output, term_output) catch |err| {
                 std.log.warn(
                     "failed to buffer visible terminal refresh for client err={s}",
                     .{@errorName(err)},
@@ -2254,6 +2298,7 @@ pub const Daemon = struct {
 
         if (payload.len == 0) return;
 
+        client.wants_output = true;
         const cmd = payload;
 
         // Chain the exit marker with `;` on the same line. `$?` captures the
@@ -2350,48 +2395,114 @@ pub const Daemon = struct {
         const file_path = payload[@sizeOf(u32)..][0..path_len];
         const file_content = payload[@sizeOf(u32) + path_len ..];
 
-        // Inject file creation through the PTY so it works over SSH.
-        // Base64-encode content and pipe through printf | base64 -d > file.
-        // Chunk large files to stay under command-line length limits.
-        // 48000 is divisible by 3 (clean base64 boundaries) and encodes
-        // to ~64KB, well under typical ARG_MAX.
-        // The commands skip queuePtyInput's cap: it would drop the chunks
-        // past PTY_WRITE_BUF_MAX and leave the file cut short. The payload
-        // is already bounded by ipc.MAX_PAYLOAD_LEN.
-        const chunk_size = 48000;
-        var offset: usize = 0;
-        var is_first = true;
-
-        while (offset < file_content.len or is_first) {
-            const end = @min(offset + chunk_size, file_content.len);
-            const chunk = file_content[offset..end];
-
-            const encoded_len = std.base64.standard.Encoder.calcSize(chunk.len);
-            const encoded = try gpa.alloc(u8, encoded_len);
-            defer gpa.free(encoded);
-            _ = std.base64.standard.Encoder.encode(encoded, chunk);
-
-            try self.pty_write_buf.appendSlice(gpa, "printf '%s' '");
-            try self.pty_write_buf.appendSlice(gpa, encoded);
-            if (is_first) {
-                try self.pty_write_buf.appendSlice(gpa, "' | base64 -d > '");
-            } else {
-                try self.pty_write_buf.appendSlice(gpa, "' | base64 -d >> '");
-            }
-            try self.pty_write_buf.appendSlice(gpa, file_path);
-            try self.pty_write_buf.appendSlice(gpa, "'");
-            try self.pty_write_buf.appendSlice(gpa, "\r");
-
-            offset = end;
-            is_first = false;
+        if (self.pending_write != null) {
+            try ipc.appendMessage(gpa, &client.write_buf, .Ack, &[_]u8{write_status_busy});
+            client.has_pending_output = true;
+            return;
         }
 
-        try ipc.appendMessage(gpa, &client.write_buf, .Ack, "");
-        client.has_pending_output = true;
+        const encoded = try gpa.alloc(u8, std.base64.standard.Encoder.calcSize(file_content.len));
+        errdefer gpa.free(encoded);
+        _ = std.base64.standard.Encoder.encode(encoded, file_content);
+
+        // Inject file creation through the PTY so it works over SSH. The
+        // base64 is streamed only after the remote tty is non-canonical: in
+        // canonical mode the kernel cuts long lines (4096 on Linux, 1024 on
+        // BSD). The empty quotes keep the echoed command from matching the
+        // markers. Skip head/base64 for empty files because BSD head rejects
+        // `-c 0`.
+        if (encoded.len == 0) {
+            try self.pty_write_buf.print(
+                gpa,
+                "sh -c 'if (: >\"$0\");then r=0;else r=1;fi;echo ZMX_WR\"\"ITE_DONE:$r' '{s}'\r",
+                .{file_path},
+            );
+        } else {
+            try self.pty_write_buf.print(
+                gpa,
+                "sh -c 's=$(stty -g);if (: >\"$0\");then stty -icanon -echo;echo ZMX_WR\"\"ITE_READY;" ++
+                    "head -c {d}|base64 -d >\"$0\";r=$?;stty \"$s\";else r=1;fi;echo ZMX_WR\"\"ITE_DONE:$r' '{s}'\r",
+                .{ encoded.len, file_path },
+            );
+        }
+        self.pending_write = .{ .client = client, .encoded = encoded };
         std.log.debug(
             "write command len={d} file_path=<redacted>",
             .{file_content.len},
         );
+    }
+
+    /// End the pending write and let the held input through.
+    fn finishWrite(self: *Daemon, gpa: std.mem.Allocator, status: u8) !void {
+        const pending = self.pending_write.?;
+        gpa.free(pending.encoded);
+        self.pending_write = null;
+
+        try self.pty_write_buf.appendSlice(gpa, self.held_pty_input.items);
+        self.held_pty_input.clearRetainingCapacity();
+
+        if (pending.client) |c| {
+            try ipc.appendMessage(gpa, &c.write_buf, .Ack, &[_]u8{status});
+            c.has_pending_output = true;
+        }
+    }
+
+    /// Give up on a write the shell stopped answering.
+    fn checkWriteDeadline(self: *Daemon, gpa: std.mem.Allocator, now_ms: i64) !void {
+        const pending = &self.pending_write.?;
+        if (pending.progress_ms == 0) pending.progress_ms = now_ms;
+        const idle_ms = now_ms - pending.progress_ms;
+
+        if (pending.streaming) {
+            if (idle_ms < write_stall_ms) return;
+            // Whatever is left would be typed at the shell; held input isn't queued yet.
+            self.pty_write_buf.clearRetainingCapacity();
+            try self.finishWrite(gpa, 1);
+            return;
+        }
+
+        // The command is still queued, so the shell may run it later: tell the
+        // client, but keep the write until then so another can't collide with it.
+        if (idle_ms >= write_stall_ms) {
+            if (pending.client) |c| {
+                try ipc.appendMessage(gpa, &c.write_buf, .Ack, &[_]u8{1});
+                c.has_pending_output = true;
+                pending.client = null;
+            }
+        }
+        if (idle_ms >= write_abandon_ms) try self.finishWrite(gpa, 1);
+    }
+
+    /// Follow a pending write through the shell's output: stream the file
+    /// after READY, answer the client after DONE.
+    fn scanWriteMarkers(self: *Daemon, gpa: std.mem.Allocator, data: []const u8) !void {
+        const pending = if (self.pending_write) |*p| p else return;
+
+        var scan_buf: [PendingWrite.carry_max + 4096]u8 = undefined;
+        @memcpy(scan_buf[0..pending.carry_len], pending.carry[0..pending.carry_len]);
+        @memcpy(scan_buf[pending.carry_len..][0..data.len], data);
+        var rest: []const u8 = scan_buf[0 .. pending.carry_len + data.len];
+
+        if (!pending.streaming) {
+            if (std.mem.indexOf(u8, rest, write_ready_marker)) |i| {
+                rest = rest[i + write_ready_marker.len ..];
+                pending.streaming = true;
+                pending.progress_ms = 0;
+                try self.pty_write_buf.appendSlice(gpa, pending.encoded);
+            }
+        }
+
+        // DONE also comes without READY when the file can't be created.
+        if (std.mem.indexOf(u8, rest, write_done_marker)) |i| {
+            const tail = rest[i + write_done_marker.len ..];
+            if (std.mem.indexOfAny(u8, tail, "\r\n")) |end| {
+                try self.finishWrite(gpa, std.fmt.parseInt(u8, tail[0..end], 10) catch 1);
+                return;
+            }
+        }
+
+        pending.carry_len = @min(PendingWrite.carry_max, rest.len);
+        @memcpy(pending.carry[0..pending.carry_len], rest[rest.len - pending.carry_len ..]);
     }
 
     fn handleEnvGet(self: *Daemon, gpa: std.mem.Allocator, client: *Client) !void {
@@ -2457,6 +2568,47 @@ pub const Daemon = struct {
         client.has_pending_output = true;
     }
 };
+
+test "client loop restores prior signal handlers after the server connection closes" {
+    const signals = [_]lib_posix.SIG{ .WINCH, .TERM, .HUP, .INT };
+    var previous: [signals.len]lib_posix.Sigaction = undefined;
+    const ignored: lib_posix.Sigaction = .{
+        .handler = .{ .handler = lib_posix.SIG.IGN },
+        .mask = lib_posix.sigemptyset(),
+        .flags = 0,
+    };
+    for (signals, &previous) |sig, *action| {
+        lib_posix.sigaction(sig, &ignored, action);
+    }
+    defer for (signals, &previous) |sig, *action| {
+        lib_posix.sigaction(sig, action, null);
+    };
+
+    // Closing the peer makes the real client loop finish without a timer or
+    // another process. It still installs and removes all its signal handlers.
+    var sockets: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &sockets));
+    lib_posix.close(sockets[1]);
+    const result = try clientLoop(sockets[0], "", 0);
+    try std.testing.expectEqual(.detach, result.kind);
+    try std.testing.expectEqual(@as(i32, -1), signal.sig_pipe[0]);
+    try std.testing.expectEqual(@as(i32, -1), signal.sig_pipe[1]);
+    for (signals) |sig| {
+        var action: lib_posix.Sigaction = undefined;
+        lib_posix.sigaction(sig, null, &action);
+        try std.testing.expectEqual(lib_posix.SIG.IGN, action.handler.handler);
+    }
+}
+
+test "daemon deinit leaves the caller-owned socket path intact" {
+    var cfg = Cfg{ .socket_dir = "", .log_dir = "" };
+    var socket_path = "/tmp/zmx-test/socket".*;
+    var daemon = Daemon.init(std.testing.io, &cfg, "test", &socket_path);
+
+    daemon.deinit(std.testing.allocator);
+
+    try std.testing.expectEqualStrings("/tmp/zmx-test/socket", &socket_path);
+}
 
 test "terminal retains the configured scrollback without the default byte cap" {
     const alloc = std.testing.allocator;

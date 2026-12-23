@@ -4,6 +4,30 @@ Use spec: https://common-changelog.org/
 
 ## Staged
 
+## v1.0.2 - 2026-11-24
+
+### Fixed
+
+- Default an empty `TERM` to `xterm-256color` when starting a session
+- Allow Ctrl C, SIGTERM, and SIGHUP to stop the client while `zmx attach` moves its terminal to another session
+- Prevent daemon shutdown crashes caused by freeing the caller-owned socket path with a different allocator
+- Stop applying a switching client's original `--labels` and command to the session it switches to ([#319](https://github.com/neurosnap/zmx/issues/319))
+- Stop rewriting OSC `133;A` prompt marks, which left duplicate multi-line prompts after a resize ([#326](https://github.com/neurosnap/zmx/issues/326))
+- `zmx write` race condition causing output to be written during canonical mode gets cut-off
+- Subscribe clients to output before broadcasting
+
+# v1.0.1 - 2026-11-06
+
+### Fixed
+
+- Release binaries translate `src/c.h` for their own target, not the build host's, so macOS binaries built on Linux resize sessions again
+
+## v1.0.0 - 2026-11-06
+
+This release sets a milestone for the maturity of this project. I have been daily driving zmx for almost a year at this point with very minor issues.
+
+Because of the IPC changes made to this project I also want the ABI contract to be more reliably frozen and a v1 release reinforces that contract this project makes with users.
+
 ### Breaking
 
 - Standardized IPC header and payloads to 8-byte aligned `extern struct` layouts. Daemons and clients must be on the same version
@@ -14,11 +38,12 @@ Use spec: https://common-changelog.org/
 - zmx as a zig package
 - Completions for [`yash`](https://magicant.github.io/yash/)
 - History command now accepts --screen (print only active screen) and --scrollback (num of rows to print)
+- Support for OpenBSD
 
 ### Changed
 
 - Upgraded to zig 0.17
-- IPC messages now carry an explicity `protocol_version` field
+- IPC messages now carry an explicit `protocol_version` field
 - The daemon now responds with `Tag.Unsupported` (255) when receiving unknown IPC tags
 
 ### Fixed
@@ -28,6 +53,10 @@ Use spec: https://common-changelog.org/
 - Prevent terminal and kitty keyboard queries from taking leadership control
 - Fixed missing terminal snapshot when attaching to a session originally started detached or via `zmx run`
 - Don't drop a client's unread input on hangup
+- Restore the terminal when the client gets SIGHUP, SIGTERM, or SIGINT
+- Ability to zmx write files larger than the PTY input buffer
+- Replay cursor style on re-attach
+- Reset colors before clearing the screen on attach
 
 ## v0.8.1 - 2026-09-05
 

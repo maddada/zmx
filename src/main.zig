@@ -34,6 +34,15 @@ fn printError(io: std.Io, comptime fmt: []const u8, args: anytype) noreturn {
     std.process.exit(1);
 }
 pub fn main(init: std.process.Init) !void {
+    mainImpl(init) catch |err| switch (err) {
+        error.Sighup => signal.reraise(.HUP),
+        error.Sigint => signal.reraise(.INT),
+        error.Sigterm => signal.reraise(.TERM),
+        else => return err,
+    };
+}
+
+fn mainImpl(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
 
@@ -191,8 +200,9 @@ pub fn main(init: std.process.Init) !void {
             .tracked_env = env_str,
             .require_existing = parsed.require_existing,
             .prompt_editor_capabilities = parsed.prompt_editor_capabilities,
-        }) catch |err| {
-            return printError(io, "cannot connect to session \"{s}\": {s}", .{ parsed.session_name, @errorName(err) });
+        }) catch |err| switch (err) {
+            error.Sighup, error.Sigint, error.Sigterm => return err,
+            else => return printError(io, "cannot connect to session \"{s}\": {s}", .{ parsed.session_name, @errorName(err) }),
         };
         return;
     } else if (std.mem.eql(u8, cmd, "prompt-editor-capability")) {
@@ -697,8 +707,7 @@ fn help(io: std.Io) !void {
         \\Write:
         \\  Writes stdin to file_path inside the session. Works over SSH.
         \\  file_path can be absolute or relative to the session shell's cwd.
-        \\  Requires base64 and printf in the remote environment.
-        \\  Large files are chunked automatically (~48KB per chunk).
+        \\  Requires sh, stty, head and base64 in the remote environment.
         \\  File path must not contain single quotes.
         \\
         \\  Examples:
