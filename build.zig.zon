@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .ghostty = .{
-            .url = "git+https://github.com/ghostty-org/ghostty#66af4c7458db7e19ae7adb44aa7054879be58b6b",
-            .hash = "ghostty-1.4.1-dev-5UdBC9pQmgWxwqALksKtjqdlS4bvrmubSPTDnmwG0Ygf",
+            .url = "git+https://github.com/ghostty-org/ghostty#58deb5fb92503433c9da25047f9e7932b0ef1a2c",
+            .hash = "ghostty-1.4.1-dev-5UdBC9VIsAXr_WTePhvqdPvkznxtDut6pE0flQdofJ-u",
         },
         .translate_c = .{
             .url = "git+https://codeberg.org/ziglang/translate-c?ref=zig-0.17.x#cfac21f3199b2b02ce3fd7db652aa456421fe4ab",
