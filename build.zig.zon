@@ -5,8 +5,11 @@
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .ghostty = .{
-            .url = "git+https://github.com/ghostty-org/ghostty#58deb5fb92503433c9da25047f9e7932b0ef1a2c",
-            .hash = "ghostty-1.4.1-dev-5UdBC9VIsAXr_WTePhvqdPvkznxtDut6pE0flQdofJ-u",
+            // libghostty-vt 1.1.0 (ghostty-org 58deb5fb) plus upstream's 078c188f0: without it, narrowing
+            // a terminal with about 1,660 different links ends the daemon. Go back to ghostty-org with
+            // the first upstream version that contains that commit.
+            .url = "git+https://github.com/maddada/ghostty#39d7b64249c2a64984f0fab808254a9689591e1c",
+            .hash = "ghostty-1.4.1-dev-5UdBC9NfsAUpZ7PuoMvA-BPcCq_0ND3g1NgVLgnpGZT6",
         },
         .translate_c = .{
             .url = "git+https://codeberg.org/ziglang/translate-c?ref=zig-0.17.x#cfac21f3199b2b02ce3fd7db652aa456421fe4ab",
