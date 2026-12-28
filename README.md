@@ -68,6 +68,18 @@ so they always return just the screen. Sessions whose daemon predates this
 feature keep serving plain `history`; the scoped flags report that the daemon
 is too old.
 
+## The terminal engine this fork builds with
+
+`build.zig.zon` pins libghostty-vt by commit and content hash. When a fix is not in an upstream release
+yet, the commit lives in [maddada/ghostty](https://github.com/maddada/ghostty). A branch and a tag keep it
+reachable there. **Never delete or move either of them**, also not after the pin moves on: every zmx
+version that pins the commit, and every Ghostex version that contains it, can only be built while the
+commit can be fetched.
+
+| Commit | Branch | Tag | What it is |
+| --- | --- | --- | --- |
+| `39d7b642` | `ghostex/vt-1.1.0` | `ghostex-vt-1.1.0-1` | `vt-1.1.0` plus upstream `078c188f0` |
+
 ## Ghostex private OSC sequences and `zmx grid`
 
 This fork carries Ghostex-only behavior layered on the attach protocol. An

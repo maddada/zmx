@@ -8,6 +8,9 @@
             // libghostty-vt 1.1.0 (ghostty-org 58deb5fb) plus upstream's 078c188f0: without it, narrowing
             // a terminal with about 1,660 different links ends the daemon. Go back to ghostty-org with
             // the first upstream version that contains that commit.
+            // Fetched by commit and content hash. The branch `ghostex/vt-1.1.0` and the tag
+            // `ghostex-vt-1.1.0-1` of maddada/ghostty keep the commit reachable: never delete or move
+            // either, also not after the pin moves on, or older zmx versions can't be built any more.
             .url = "git+https://github.com/maddada/ghostty#39d7b64249c2a64984f0fab808254a9689591e1c",
             .hash = "ghostty-1.4.1-dev-5UdBC9NfsAUpZ7PuoMvA-BPcCq_0ND3g1NgVLgnpGZT6",
         },
