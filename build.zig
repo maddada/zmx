@@ -52,6 +52,9 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .@"emit-lib-vt" = true,
+        // Without it the Linux targets below get Ghostty's GTK app, which insists on system
+        // libraries, while a macOS build has already turned those off: every build on a Mac fails.
+        .@"app-runtime" = .none,
         // Not redundant: in lib-vt mode emit-xcframework defaults to "xcodebuild
         // on PATH" (true even via the CLT stub), which pulls in the iOS SDK at
         // configure time and breaks builds without full Xcode.
@@ -154,6 +157,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .@"emit-lib-vt" = true,
+            .@"app-runtime" = .none,
             .@"emit-xcframework" = false,
             .@"emit-macos-app" = false,
         });
@@ -223,6 +227,7 @@ pub fn build(b: *std.Build) void {
                 .target = resolved,
                 .optimize = .ReleaseSafe,
                 .@"emit-lib-vt" = true,
+                .@"app-runtime" = .none,
                 .@"emit-xcframework" = false,
                 .@"emit-macos-app" = false,
             })) |release_dep| {
