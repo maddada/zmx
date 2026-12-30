@@ -54,11 +54,17 @@ pub const TransmitCache = struct {
     entries: std.AutoHashMapUnmanaged(u32, CachedTransmit) = .empty,
     total_bytes: usize = 0,
 
-    pub fn deinit(self: *TransmitCache, alloc: std.mem.Allocator) void {
+    pub fn clear(self: *TransmitCache, alloc: std.mem.Allocator) void {
         var it = self.entries.valueIterator();
         while (it.next()) |entry| alloc.free(entry.encoded);
-        self.entries.deinit(alloc);
+        self.entries.clearAndFree(alloc);
         self.total_bytes = 0;
+    }
+
+    pub fn deinit(self: *TransmitCache, alloc: std.mem.Allocator) void {
+        self.clear(alloc);
+        self.entries.deinit(alloc);
+        self.entries = .empty;
     }
 
     fn pruneMissing(self: *TransmitCache, alloc: std.mem.Allocator, storage: *const graphics.ImageStorage) void {
@@ -106,7 +112,7 @@ pub const TransmitCache = struct {
             alloc.free(old.value.encoded);
         }
         if (self.total_bytes + encoded.len > transmit_cache_max_bytes) {
-            self.deinit(alloc);
+            self.clear(alloc);
         }
         const duped = alloc.dupe(u8, encoded) catch return;
         self.entries.put(alloc, image.id, .{
