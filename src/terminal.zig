@@ -194,6 +194,14 @@ fn writeCursorStyle(writer: *std.Io.Writer, term: *ghostty_vt.Terminal) !void {
 /// CDXC:Zmx 2026-09-24 WHY:
 /// Replay must preserve soft wraps for later reflow, so emit unwrapped content with autowrap enabled and restore the application's mode afterward. Move every replayed history row beyond the client's viewport before clearing the live grid, as wmx's history snapshot does; otherwise short scrollback disappears on attachment.
 pub fn serializeTerminalState(alloc: std.mem.Allocator, term: *ghostty_vt.Terminal) ?[]const u8 {
+    return serializeTerminalStateCached(alloc, term, null);
+}
+
+pub fn serializeTerminalStateCached(
+    alloc: std.mem.Allocator,
+    term: *ghostty_vt.Terminal,
+    kitty_cache: ?*kitty_replay.TransmitCache,
+) ?[]const u8 {
     var builder: std.Io.Writer.Allocating = .init(alloc);
     defer builder.deinit();
 
@@ -310,7 +318,7 @@ pub fn serializeTerminalState(alloc: std.mem.Allocator, term: *ghostty_vt.Termin
         std.log.warn("failed to format terminal state err={s}", .{@errorName(err)});
         return null;
     };
-    kitty_replay.write(alloc, &builder.writer, term, .fresh) catch return null;
+    kitty_replay.writeCached(alloc, &builder.writer, term, .fresh, kitty_cache) catch return null;
 
     if (!had_wraparound) builder.writer.writeAll("\x1b[?7l") catch return null;
     writePwd(&builder.writer, term);
@@ -354,7 +362,15 @@ pub const resync_suffix = "\x1b[?2026l";
 /// the attach snapshot: screen, history, modes, title and pwd. The synchronized-output pair makes a
 /// terminal that honours it paint the result once, as the visible refresh does.
 pub fn serializeResyncState(alloc: std.mem.Allocator, term: *ghostty_vt.Terminal) ?[]const u8 {
-    const state = serializeTerminalState(alloc, term) orelse return null;
+    return serializeResyncStateCached(alloc, term, null);
+}
+
+pub fn serializeResyncStateCached(
+    alloc: std.mem.Allocator,
+    term: *ghostty_vt.Terminal,
+    kitty_cache: ?*kitty_replay.TransmitCache,
+) ?[]const u8 {
+    const state = serializeTerminalStateCached(alloc, term, kitty_cache) orelse return null;
     defer alloc.free(state);
     return std.mem.concat(alloc, u8, &.{ resync_prefix, state, resync_suffix }) catch |err| {
         std.log.warn("failed to allocate resync state err={s}", .{@errorName(err)});
@@ -370,6 +386,14 @@ pub fn serializeResyncState(alloc: std.mem.Allocator, term: *ghostty_vt.Terminal
 /// clear-and-repaint snapshot of the active viewport so no bytes reach the PTY
 /// and no scrollback is duplicated.
 pub fn serializeVisibleTerminalState(alloc: std.mem.Allocator, term: *ghostty_vt.Terminal) ?[]const u8 {
+    return serializeVisibleTerminalStateCached(alloc, term, null);
+}
+
+pub fn serializeVisibleTerminalStateCached(
+    alloc: std.mem.Allocator,
+    term: *ghostty_vt.Terminal,
+    kitty_cache: ?*kitty_replay.TransmitCache,
+) ?[]const u8 {
     var builder: std.Io.Writer.Allocating = .init(alloc);
     defer builder.deinit();
 
@@ -429,7 +453,7 @@ pub fn serializeVisibleTerminalState(alloc: std.mem.Allocator, term: *ghostty_vt
         std.log.warn("failed to format visible terminal state err={s}", .{@errorName(err)});
         return null;
     };
-    kitty_replay.write(alloc, &builder.writer, term, .screen_cleared) catch return null;
+    kitty_replay.writeCached(alloc, &builder.writer, term, .screen_cleared, kitty_cache) catch return null;
 
     if (!had_wraparound) builder.writer.writeAll("\x1b[?7l") catch return null;
     writePwd(&builder.writer, term);

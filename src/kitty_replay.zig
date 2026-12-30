@@ -34,6 +34,96 @@ pub const Client = enum {
     screen_cleared,
 };
 
+/// Maximum total bytes of deflated + base64 Kitty transmit sequences kept in
+/// memory per daemon across refreshes/resizes.
+const transmit_cache_max_bytes: usize = 64 * 1024 * 1024;
+
+const CachedTransmit = struct {
+    width: u32,
+    height: u32,
+    format: graphics.Image.Format,
+    pixels_len: usize,
+    pixels_hash: u64,
+    encoded: []u8,
+};
+
+/// Caches deflated + base64-encoded Kitty transmit commands keyed by image id
+/// so repeated attaches, resyncs, and visible refreshes do not synchronously
+/// re-compress the same decoded RGBA buffers on the single daemon loop thread.
+pub const TransmitCache = struct {
+    entries: std.AutoHashMapUnmanaged(u32, CachedTransmit) = .empty,
+    total_bytes: usize = 0,
+
+    pub fn deinit(self: *TransmitCache, alloc: std.mem.Allocator) void {
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry| alloc.free(entry.encoded);
+        self.entries.deinit(alloc);
+        self.total_bytes = 0;
+    }
+
+    fn pruneMissing(self: *TransmitCache, alloc: std.mem.Allocator, storage: *const graphics.ImageStorage) void {
+        if (self.entries.count() == 0) return;
+        var stale: std.ArrayList(u32) = .empty;
+        defer stale.deinit(alloc);
+        var it = self.entries.keyIterator();
+        while (it.next()) |id_ptr| {
+            if (!storage.images.contains(id_ptr.*)) {
+                stale.append(alloc, id_ptr.*) catch break;
+            }
+        }
+        for (stale.items) |id| {
+            if (self.entries.fetchRemove(id)) |removed| {
+                self.total_bytes -|= removed.value.encoded.len;
+                alloc.free(removed.value.encoded);
+            }
+        }
+    }
+
+    fn get(self: *const TransmitCache, image: graphics.Image, pixels: []const u8, pixels_hash: u64) ?[]const u8 {
+        const entry = self.entries.get(image.id) orelse return null;
+        if (entry.width == image.width and
+            entry.height == image.height and
+            entry.format == image.format and
+            entry.pixels_len == pixels.len and
+            entry.pixels_hash == pixels_hash)
+        {
+            return entry.encoded;
+        }
+        return null;
+    }
+
+    fn put(
+        self: *TransmitCache,
+        alloc: std.mem.Allocator,
+        image: graphics.Image,
+        pixels_len: usize,
+        pixels_hash: u64,
+        encoded: []const u8,
+    ) void {
+        if (encoded.len > transmit_cache_max_bytes) return;
+        if (self.entries.fetchRemove(image.id)) |old| {
+            self.total_bytes -|= old.value.encoded.len;
+            alloc.free(old.value.encoded);
+        }
+        if (self.total_bytes + encoded.len > transmit_cache_max_bytes) {
+            self.deinit(alloc);
+        }
+        const duped = alloc.dupe(u8, encoded) catch return;
+        self.entries.put(alloc, image.id, .{
+            .width = image.width,
+            .height = image.height,
+            .format = image.format,
+            .pixels_len = pixels_len,
+            .pixels_hash = pixels_hash,
+            .encoded = duped,
+        }) catch {
+            alloc.free(duped);
+            return;
+        };
+        self.total_bytes += duped.len;
+    }
+};
+
 /// Write the active screen's pictures and placements, after the snapshot's text and modes: the
 /// modes re-enter the alternate screen with `?1049h`, which clears it, pictures included. Placing
 /// moves the cursor, so it is saved and restored (DECSC/DECRC keep the position, pending wrap,
@@ -41,19 +131,39 @@ pub const Client = enum {
 /// A picture that cannot be written (out of memory) leaves the snapshot without pictures, not
 /// without its text.
 pub fn write(alloc: std.mem.Allocator, writer: *std.Io.Writer, term: *ghostty_vt.Terminal, client: Client) std.Io.Writer.Error!void {
-    if (term.screens.active.kitty_images.images.count() == 0) return;
+    return writeCached(alloc, writer, term, client, null);
+}
+
+pub fn writeCached(
+    alloc: std.mem.Allocator,
+    writer: *std.Io.Writer,
+    term: *ghostty_vt.Terminal,
+    client: Client,
+    cache: ?*TransmitCache,
+) std.Io.Writer.Error!void {
+    if (term.screens.active.kitty_images.images.count() == 0) {
+        if (cache) |c| c.pruneMissing(alloc, &term.screens.active.kitty_images);
+        return;
+    }
     var pictures: std.Io.Writer.Allocating = .init(alloc);
     defer pictures.deinit();
-    writePictures(alloc, &pictures.writer, term, client) catch |err| {
+    writePictures(alloc, &pictures.writer, term, client, cache) catch |err| {
         std.log.warn("failed to replay kitty graphics err={s}", .{@errorName(err)});
         return;
     };
     try writer.writeAll(pictures.written());
 }
 
-fn writePictures(alloc: std.mem.Allocator, writer: *std.Io.Writer, term: *ghostty_vt.Terminal, client: Client) !void {
+fn writePictures(
+    alloc: std.mem.Allocator,
+    writer: *std.Io.Writer,
+    term: *ghostty_vt.Terminal,
+    client: Client,
+    cache: ?*TransmitCache,
+) !void {
     const screen = term.screens.active;
     const storage = &screen.kitty_images;
+    if (cache) |c| c.pruneMissing(alloc, storage);
 
     var saved_cursor = false;
     var image_it = storage.images.iterator();
@@ -78,7 +188,7 @@ fn writePictures(alloc: std.mem.Allocator, writer: *std.Io.Writer, term: *ghostt
         const unplaced = image.metadata.placement_count == 0 and !image.metadata.implicit_id;
         if (replayed == 0 and !unplaced) continue;
 
-        if (!survives) try writeTransmit(alloc, writer, image, pixels);
+        if (!survives) try writeTransmitCached(alloc, writer, image, pixels, cache);
 
         placement_it = storage.placements.iterator();
         while (placement_it.next()) |entry| {
@@ -131,6 +241,30 @@ fn placementFate(term: *ghostty_vt.Terminal, image: graphics.Image, placement: g
 /// Base64 bytes per transmission chunk; the protocol allows at most 4096.
 const chunk_b64_len = 4096;
 const chunk_raw_len = chunk_b64_len / 4 * 3;
+
+fn writeTransmitCached(
+    alloc: std.mem.Allocator,
+    writer: *std.Io.Writer,
+    image: graphics.Image,
+    pixels: []const u8,
+    cache: ?*TransmitCache,
+) !void {
+    if (cache) |c| {
+        const pixels_hash = std.hash.Wyhash.hash(0, pixels);
+        if (c.get(image, pixels, pixels_hash)) |encoded| {
+            try writer.writeAll(encoded);
+            return;
+        }
+        var buf: std.Io.Writer.Allocating = .init(alloc);
+        defer buf.deinit();
+        try writeTransmit(alloc, &buf.writer, image, pixels);
+        const encoded = buf.written();
+        c.put(alloc, image, pixels.len, pixels_hash, encoded);
+        try writer.writeAll(encoded);
+        return;
+    }
+    try writeTransmit(alloc, writer, image, pixels);
+}
 
 /// The picture's pixels, deflated (`o=z`): the store keeps them decoded, and a PNG sent as a few
 /// hundred bytes is otherwise resent as width × height × 4.

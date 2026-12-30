@@ -535,7 +535,7 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
         });
 
         var pty_events: i16 = lib_posix.POLL.IN;
-        if (daemon.pty_write_buf.items.len > 0) {
+        if (daemon.pendingPtyWriteLen() > 0) {
             pty_events |= lib_posix.POLL.OUT;
         }
         try poll_fds.append(gpa, .{
@@ -647,7 +647,7 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
                     // not a `zmx run` tail-only client.
                     if (!daemon.hasTerminalClient() and
                         daemon.pending_write == null and
-                        daemon.pty_write_buf.items.len < Daemon.PTY_WRITE_BUF_MAX)
+                        daemon.pendingPtyWriteLen() < Daemon.PTY_WRITE_BUF_MAX)
                     {
                         util.respondToDeviceAttributes(gpa, &daemon.pty_write_buf, buf[0..n]);
                     }
@@ -705,8 +705,8 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
         }
 
         if (poll_fds.items[1].revents & lib_posix.POLL.OUT != 0) {
-            while (daemon.pty_write_buf.items.len > 0) {
-                const n = lib_posix.write(pty_fd, daemon.pty_write_buf.items) catch |err| {
+            while (daemon.pendingPtyWriteLen() > 0) {
+                const n = lib_posix.write(pty_fd, daemon.pendingPtyWriteSlice()) catch |err| {
                     if (err != error.WouldBlock) {
                         // Everything still queued for the pty is thrown away
                         // here, which silently eats already-acked `.Send` /
@@ -717,14 +717,14 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
                         // after this daemon's pid, which identifies it.
                         std.log.err(
                             "pty write failed: {s}; dropped {d} unflushed pty input bytes session=<redacted>",
-                            .{ @errorName(err), daemon.pty_write_buf.items.len },
+                            .{ @errorName(err), daemon.pendingPtyWriteLen() },
                         );
-                        daemon.pty_write_buf.clearRetainingCapacity();
+                        daemon.clearPtyWriteBuf();
                     }
                     break;
                 };
                 if (n == 0) break;
-                daemon.pty_write_buf.replaceRange(gpa, 0, n, &[_]u8{}) catch unreachable;
+                daemon.consumePtyWritten(n);
                 if (daemon.pending_write) |*pending| pending.progress_ms = 0;
             }
         }
@@ -820,7 +820,7 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
 
             if (revents & lib_posix.POLL.OUT != 0) {
                 // Flush pending output buffers
-                const n = lib_posix.write(client.socket_fd, client.write_buf.items) catch |err| blk: {
+                const n = lib_posix.write(client.socket_fd, client.pendingWriteSlice()) catch |err| blk: {
                     if (err == error.WouldBlock) break :blk 0;
                     // Error on write, close client
                     const last = daemon.closeClient(gpa, client, i, false);
@@ -830,17 +830,17 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
 
                 if (n > 0) {
                     client.sent_output = true;
-                    client.write_buf.replaceRange(gpa, 0, n, &[_]u8{}) catch unreachable;
+                    client.consumeWritten(n);
                     client.resync_bytes -|= n;
                 }
 
                 // Everything queued before the skip has reached the client: send it
                 // the current screen and history in place of the output it missed.
-                if (client.write_buf.items.len == 0 and client.resync_pending) {
+                if (client.pendingWriteLen() == 0 and client.resync_pending) {
                     daemon.appendResync(gpa, client, &term);
                 }
 
-                if (client.write_buf.items.len == 0) {
+                if (client.pendingWriteLen() == 0) {
                     client.has_pending_output = false;
                 }
             }
@@ -913,6 +913,7 @@ pub const Client = struct {
     activity: u64 = 0,
     read_buf: ipc.SocketBuffer,
     write_buf: std.ArrayList(u8),
+    write_offset: usize = 0,
     /// The escape sequence this client's last read left open while it was not the leader,
     /// kept to be judged with the next read (`Daemon.handleInput`).
     held_input: std.ArrayList(u8) = .empty,
@@ -927,14 +928,44 @@ pub const Client = struct {
     resync_bytes: usize = 0,
     /// Live output dropped since this client started skipping, for the resync log line.
     skipped_bytes: usize = 0,
+    /// Set once a stalled non-terminal client hits `NON_TERMINAL_BACKLOG_MAX` so the warning logs once.
+    non_terminal_backlog_warned: bool = false,
+
+    pub fn pendingWriteSlice(self: *const Client) []const u8 {
+        return self.write_buf.items[self.write_offset..];
+    }
+
+    pub fn pendingWriteLen(self: *const Client) usize {
+        return self.write_buf.items.len -| self.write_offset;
+    }
+
+    pub fn clearWriteBuf(self: *Client) void {
+        self.write_buf.clearRetainingCapacity();
+        self.write_offset = 0;
+    }
+
+    pub fn consumeWritten(self: *Client, n: usize) void {
+        self.write_offset += n;
+        if (self.write_offset >= self.write_buf.items.len) {
+            self.write_buf.clearRetainingCapacity();
+            self.write_offset = 0;
+            self.non_terminal_backlog_warned = false;
+        } else if (self.write_offset >= 64 * 1024 and self.write_offset * 2 >= self.write_buf.items.len) {
+            const remaining = self.write_buf.items.len - self.write_offset;
+            std.mem.copyForwards(u8, self.write_buf.items[0..remaining], self.write_buf.items[self.write_offset..]);
+            self.write_buf.items.len = remaining;
+            self.write_offset = 0;
+        }
+    }
 
     /// Live output queued for this client and not yet written to its socket.
     pub fn outputBacklog(self: *const Client) usize {
-        return self.write_buf.items.len -| self.resync_bytes;
+        return self.pendingWriteLen() -| self.resync_bytes;
     }
 
     /// Queue PTY output, unless this terminal client is too far behind to take it: then it skips
-    /// ahead and waits for its resync snapshot (`resync_pending`).
+    /// ahead and waits for its resync snapshot (`resync_pending`). Non-terminal `tail` clients get
+    /// a much higher hard ceiling so a wedged reader cannot OOM the daemon.
     pub fn queueLiveOutput(self: *Client, gpa: std.mem.Allocator, data: []const u8) !void {
         if (self.is_terminal) {
             if (self.resync_pending) {
@@ -950,6 +981,15 @@ pub const Client = struct {
                 self.skipped_bytes = data.len;
                 return;
             }
+        } else if (self.pendingWriteLen() + data.len > Daemon.NON_TERMINAL_BACKLOG_MAX) {
+            if (!self.non_terminal_backlog_warned) {
+                self.non_terminal_backlog_warned = true;
+                std.log.warn(
+                    "non-terminal client backlog cap reached, dropping output client_fd={d} backlog={d}",
+                    .{ self.socket_fd, self.pendingWriteLen() },
+                );
+            }
+            return;
         }
         try ipc.appendMessage(gpa, &self.write_buf, .Output, data);
         self.has_pending_output = true;
@@ -1010,9 +1050,11 @@ pub const Daemon = struct {
     socket_path: []const u8,
     // === opt ===
     pty_write_buf: std.ArrayList(u8) = .empty,
+    pty_write_offset: usize = 0,
     pending_write: ?PendingWrite = null,
     // Input that arrives during a write: it would land in the file otherwise.
     held_pty_input: std.ArrayList(u8) = .empty,
+    kitty_cache: kitty_replay.TransmitCache = .{},
     clients: std.ArrayList(*Client) = .empty,
     labels: std.StringHashMapUnmanaged([]u8) = .empty,
     // This control which client is the leader.  The leader controls terminal state and
@@ -1086,6 +1128,7 @@ pub const Daemon = struct {
         if (self.pending_write) |pending| gpa.free(pending.encoded);
         self.held_pty_input.deinit(gpa);
         self.pty_write_buf.deinit(gpa);
+        self.kitty_cache.deinit(gpa);
         self.title_coalescer.deinit(gpa);
         self.program_status.deinit(gpa);
         // socket_path is NOT freed here: init()'s contract says the caller
@@ -1559,6 +1602,36 @@ pub const Daemon = struct {
     /// never reaches it. The attach client stops reading past its own smaller cap
     /// (`CLIENT_STDOUT_BACKLOG_MAX`), which is what keeps a slow link's backlog here.
     pub const CLIENT_BACKLOG_MAX: usize = 1024 * 1024;
+    /// Hard ceiling for non-terminal `tail` clients so a wedged reader cannot grow `write_buf` without bound.
+    pub const NON_TERMINAL_BACKLOG_MAX: usize = 16 * 1024 * 1024;
+    /// Cap for title and program-status plumbing watchers so a wedged watcher cannot grow `write_buf` without bound.
+    pub const PLUMBING_BACKLOG_MAX: usize = 256 * 1024;
+
+    pub fn pendingPtyWriteSlice(self: *const Daemon) []const u8 {
+        return self.pty_write_buf.items[self.pty_write_offset..];
+    }
+
+    pub fn pendingPtyWriteLen(self: *const Daemon) usize {
+        return self.pty_write_buf.items.len -| self.pty_write_offset;
+    }
+
+    pub fn clearPtyWriteBuf(self: *Daemon) void {
+        self.pty_write_buf.clearRetainingCapacity();
+        self.pty_write_offset = 0;
+    }
+
+    pub fn consumePtyWritten(self: *Daemon, n: usize) void {
+        self.pty_write_offset += n;
+        if (self.pty_write_offset >= self.pty_write_buf.items.len) {
+            self.pty_write_buf.clearRetainingCapacity();
+            self.pty_write_offset = 0;
+        } else if (self.pty_write_offset >= 64 * 1024 and self.pty_write_offset * 2 >= self.pty_write_buf.items.len) {
+            const remaining = self.pty_write_buf.items.len - self.pty_write_offset;
+            std.mem.copyForwards(u8, self.pty_write_buf.items[0..remaining], self.pty_write_buf.items[self.pty_write_offset..]);
+            self.pty_write_buf.items.len = remaining;
+            self.pty_write_offset = 0;
+        }
+    }
 
     /// Queue the resync snapshot for a client that skipped live output (`Client.resync_pending`).
     pub fn appendResync(self: *Daemon, gpa: std.mem.Allocator, client: *Client, term: *ghostty_vt.Terminal) void {
@@ -1566,13 +1639,13 @@ pub const Daemon = struct {
         const skipped = client.skipped_bytes;
         client.skipped_bytes = 0;
         if (!self.has_pty_output) return;
-        const restore_data = util.serializeResyncState(gpa, term) orelse return;
+        const restore_data = util.serializeResyncStateCached(gpa, term, &self.kitty_cache) orelse return;
         defer gpa.free(restore_data);
         ipc.appendMessage(gpa, &client.write_buf, .Output, restore_data) catch |err| {
             std.log.warn("failed to buffer resync snapshot err={s}", .{@errorName(err)});
             return;
         };
-        client.resync_bytes = client.write_buf.items.len;
+        client.resync_bytes = client.pendingWriteLen();
         client.has_pending_output = true;
         std.log.info(
             "client resynced client_fd={d} skipped_bytes={d} snapshot_bytes={d}",
@@ -1598,7 +1671,8 @@ pub const Daemon = struct {
     ) ipc.SendAckStatus {
         if (data.len == 0) return .queued;
         const queue = if (self.pending_write != null) &self.held_pty_input else &self.pty_write_buf;
-        if (queue.items.len + data.len > PTY_WRITE_BUF_MAX) {
+        const pending_len = if (self.pending_write != null) self.held_pty_input.items.len else self.pendingPtyWriteLen();
+        if (pending_len + data.len > PTY_WRITE_BUF_MAX) {
             std.log.warn(
                 "pty input dropped {d} bytes (buffer full, shell not reading)",
                 .{data.len},
@@ -1780,7 +1854,7 @@ pub const Daemon = struct {
         // CDXC:Zmx 2026-10-24 WHY:
         // Pty output broadcast between accept() and this Init is raw output the snapshot below already holds, including device queries the session has answered; a terminal that received it would answer them again. Drop it, but only while nothing has reached the socket yet: frames are written without regard to their boundaries, so a partly written buffer starts mid-frame and dropping its tail would break the client's framing.
         if (!client.is_terminal and !client.sent_output) {
-            client.write_buf.clearRetainingCapacity();
+            client.clearWriteBuf();
             client.has_pending_output = false;
         }
         client.is_terminal = true;
@@ -1819,7 +1893,7 @@ pub const Daemon = struct {
                 "cursor before serialize: x={d} y={d} pending_wrap={}",
                 .{ cursor.x, cursor.y, cursor.pending_wrap },
             );
-            if (util.serializeTerminalState(gpa, term)) |term_output| {
+            if (util.serializeTerminalStateCached(gpa, term, &self.kitty_cache)) |term_output| {
                 std.log.debug("serialize terminal state", .{});
                 defer gpa.free(term_output);
                 ipc.appendMessage(gpa, &client.write_buf, .Output, term_output) catch |err| {
@@ -1880,7 +1954,7 @@ pub const Daemon = struct {
         if (!self.has_pty_output) return;
         // A skipping client is about to get a full snapshot; a repaint now would only add backlog.
         if (client.resync_pending) return;
-        if (util.serializeVisibleTerminalState(gpa, term)) |term_output| {
+        if (util.serializeVisibleTerminalStateCached(gpa, term, &self.kitty_cache)) |term_output| {
             std.log.debug("serialize visible terminal state", .{});
             defer gpa.free(term_output);
             ipc.appendMessage(gpa, &client.write_buf, .Output, term_output) catch |err| {
@@ -2119,6 +2193,7 @@ pub const Daemon = struct {
     }
 
     fn sendProgramStatus(self: *Daemon, gpa: std.mem.Allocator, client: *Client) !void {
+        if (client.pendingWriteLen() >= PLUMBING_BACKLOG_MAX) return;
         var builder: std.Io.Writer.Allocating = .init(gpa);
         defer builder.deinit();
         try self.program_status.writeJson(&builder.writer);
@@ -2148,6 +2223,7 @@ pub const Daemon = struct {
 
     fn sendTitleToClient(self: *Daemon, gpa: std.mem.Allocator, client: *Client, title: []const u8) !void {
         _ = self;
+        if (client.pendingWriteLen() >= PLUMBING_BACKLOG_MAX) return;
         try ipc.appendMessage(gpa, &client.write_buf, .TitleObserved, title);
         client.has_pending_output = true;
     }
@@ -2377,8 +2453,7 @@ pub const Daemon = struct {
         self.has_pty_output = true;
         for (self.clients.items) |client| {
             if (client.isPlumbing()) continue;
-            try ipc.appendMessage(gpa, &client.write_buf, .Output, payload);
-            client.has_pending_output = true;
+            try client.queueLiveOutput(gpa, payload);
         }
         if (self.clients.items.len > 0) {
             lib_posix.kill(self.pid, lib_posix.SIG.WINCH) catch |err| {
@@ -2456,7 +2531,7 @@ pub const Daemon = struct {
         if (pending.streaming) {
             if (idle_ms < write_stall_ms) return;
             // Whatever is left would be typed at the shell; held input isn't queued yet.
-            self.pty_write_buf.clearRetainingCapacity();
+            self.clearPtyWriteBuf();
             try self.finishWrite(gpa, 1);
             return;
         }
